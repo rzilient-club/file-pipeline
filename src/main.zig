@@ -1,6 +1,7 @@
 const std = @import("std");
 const magic = @import("magic.zig");
 const encrypt = @import("encrypt.zig");
+const compress = @import("compress.zig");
 const builtin = @import("builtin");
 
 /// Internal working buffer for intermediate processing steps.
@@ -67,13 +68,24 @@ export fn processFile(
     const max_payload = out_len - HEADER_SIZE;
     const payload_start = out_ptr + HEADER_SIZE;
 
-    const compressed = false;
+    var compressed = false;
     var current_data = file_data;
 
-    // Step 2: Compress if image
+    // Step 2: Strip metadata if image
     if (file_type.isImage()) {
-        // TODO: implement compression, write to heap buffer, update current_data
-        // For now, pass through original bytes
+        const stripped_len = switch (file_type) {
+            .jpeg => compress.stripJpeg(file_data, &heap),
+            .png => compress.stripPng(file_data, &heap),
+            else => null,
+        };
+
+        if (stripped_len) |len| {
+            // Only use stripped version if it's actually smaller
+            if (len < file_data.len) {
+                current_data = heap[0..len];
+                compressed = true;
+            }
+        }
     }
 
     // Step 3: Encrypt if key provided
