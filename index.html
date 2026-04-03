@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>File Pipeline - WASM Test</title>
+  <style>
+    body { font-family: monospace; max-width: 800px; margin: 40px auto; padding: 0 20px; }
+    h2 { border-bottom: 1px solid #ccc; padding-bottom: 8px; }
+    .section { margin: 20px 0; padding: 16px; border: 1px solid #ddd; border-radius: 4px; }
+    label { display: block; margin: 8px 0 4px; font-weight: bold; }
+    input[type="file"], input[type="text"] { margin: 4px 0 12px; }
+    input[type="text"] { padding: 4px 8px; width: 300px; }
+    button { padding: 6px 16px; margin: 4px 8px 4px 0; cursor: pointer; }
+    pre { background: #f5f5f5; padding: 12px; overflow-x: auto; white-space: pre-wrap; max-height: 400px; overflow-y: auto; }
+    .success { color: green; }
+    .error { color: red; }
+    #preview { max-width: 100%; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h2>File Pipeline - WASM Test</h2>
+
+  <div class="section">
+    <h3>Setup</h3>
+    <pre id="status">Loading WASM...</pre>
+  </div>
+
+  <div class="section">
+    <h3>Upload Path (processFile)</h3>
+    <label>Select a file (image, PDF, or CSV):</label>
+    <input type="file" id="uploadFile" accept=".jpg,.jpeg,.png,.pdf,.csv" />
+
+    <label>Encryption key (leave empty to skip encryption):</label>
+    <input type="text" id="encryptKey" placeholder="my_secret_passphrase" />
+
+    <button id="btnProcess" disabled>Process File</button>
+    <pre id="uploadResult"></pre>
+  </div>
+
+  <div class="section">
+    <h3>Download Path (decryptFile)</h3>
+    <p>Uses the encrypted output from above. Enter the same key to decrypt.</p>
+
+    <label>Decryption key:</label>
+    <input type="text" id="decryptKey" placeholder="my_secret_passphrase" />
+
+    <button id="btnDecrypt" disabled>Decrypt File</button>
+    <pre id="decryptResult"></pre>
+
+    <div id="previewContainer" style="display:none;">
+      <h4>Preview:</h4>
+      <img id="previewImg" style="display:none; max-width:100%;" />
+      <iframe id="previewPdf" style="display:none; width:100%; height:400px; border:1px solid #ccc;"></iframe>
+      <pre id="previewCsv" style="display:none;"></pre>
+    </div>
+  </div>
+
+  <script>
+    // File type mapping from header byte
+    const FileType = { 0: 'unknown', 1: 'image', 2: 'pdf', 3: 'csv' };
+
+    // WASM memory layout
+    let wasmInstance = null;
+    let FILE_OFFSET, KEY_OFFSET, OUT_OFFSET, MAX_OUT;
+    let lastProcessedBytes = null; // store encrypted output for decrypt test
+
+    // Parse the 8-byte header from WASM output
+    function parseHeader(wasm, outOffset, totalLen) {
+      const mem = new Uint8Array(wasm.exports.memory.buffer);
+      const success = mem[outOffset] === 1;
+      const fileType = FileType[mem[outOffset + 1]] || 'unknown';
+      const compressed = mem[outOffset + 2] === 1;
+      const encrypted = mem[outOffset + 3] === 1;
+      const view = new DataView(wasm.exports.memory.buffer);
+      const payloadLen = view.getUint32(outOffset + 4, true);
+
+      const payload = success
+        ? new Uint8Array(wasm.exports.memory.buffer, outOffset + 8, payloadLen)
+        : null;
+
+      return { success, fileType, compressed, encrypted, payloadLen, payload };
+    }
+
+    // Load WASM with the jsGetRandomBytes import
+    WebAssembly.instantiateStreaming(fetch("zig-out/bin/file_pipeline.wasm"), {
+      env: {
+        jsGetRandomBytes: (ptr, len) => {
+          const buf = new Uint8Array(wasmInstance.exports.memory.buffer, ptr, len);
+          crypto.getRandomValues(buf);
+        }
+      }
+    }).then(result => {
+      wasmInstance = result.instance;
+
+      const heapBase = wasmInstance.exports.getHeapBase();
+      const align = 64 * 1024;
+      const base = Math.ceil(heapBase / align) * align;
+
+      FILE_OFFSET = base;
+      KEY_OFFSET  = base + 4 * 1024 * 1024;    // 4mb for file
+      OUT_OFFSET  = base + 4 * 1024 * 1024 + 64 * 1024; // 64kb for key
+      MAX_OUT     = 5 * 1024 * 1024;            // 5mb for output
+
+      const statusEl = document.getElementById('status');
+      statusEl.innerHTML =
+        `<span class="success">WASM loaded successfully</span>\n` +
+        `Heap base: ${heapBase}\n` +
+        `FILE_OFFSET: ${FILE_OFFSET}\n` +
+        `KEY_OFFSET:  ${KEY_OFFSET}\n` +
+        `OUT_OFFSET:  ${OUT_OFFSET}\n` +
+        `MAX_OUT:     ${MAX_OUT}`;
+
+      document.getElementById('btnProcess').disabled = false;
+    }).catch(err => {
+      document.getElementById('status').innerHTML =
+        `<span class="error">WASM load failed: ${err.message}</span>`;
+    });
+
+    // Process file (upload path)
+    document.getElementById('btnProcess').addEventListener('click', async () => {
+      const fileInput = document.getElementById('uploadFile');
+      const file = fileInput.files[0];
+      if (!file || !wasmInstance) return;
+
+      const resultEl = document.getElementById('uploadResult');
+      resultEl.textContent = 'Processing...';
+
+      const fileBytes = new Uint8Array(await file.arrayBuffer());
+      const keyStr = document.getElementById('encryptKey').value;
+      const keyBytes = new TextEncoder().encode(keyStr);
+      const mem = new Uint8Array(wasmInstance.exports.memory.buffer);
+
+      // Write file bytes into WASM memory
+      mem.set(fileBytes, FILE_OFFSET);
+
+      // Write key bytes into WASM memory
+      if (keyBytes.length > 0) {
+        mem.set(keyBytes, KEY_OFFSET);
+      }
+
+      const totalLen = wasmInstance.exports.processFile(
+        FILE_OFFSET, fileBytes.length,
+        KEY_OFFSET, keyBytes.length,
+        OUT_OFFSET, MAX_OUT
+      );
+
+      const result = parseHeader(wasmInstance, OUT_OFFSET, totalLen);
+
+      let output = `File: ${file.name} (${fileBytes.length} bytes)\n`;
+      output += `Total output: ${totalLen} bytes\n`;
+      output += `---\n`;
+      output += `Success:    ${result.success}\n`;
+      output += `File type:  ${result.fileType}\n`;
+      output += `Compressed: ${result.compressed}\n`;
+      output += `Encrypted:  ${result.encrypted}\n`;
+      output += `Payload:    ${result.payloadLen} bytes\n`;
+
+      if (result.success && result.encrypted) {
+        // Store a copy for decrypt testing
+        lastProcessedBytes = new Uint8Array(result.payload).slice();
+        output += `\n(Encrypted bytes stored for decrypt test)`;
+        document.getElementById('btnDecrypt').disabled = false;
+      } else if (result.success) {
+        lastProcessedBytes = null;
+        output += `\n(No encryption - nothing to decrypt)`;
+        document.getElementById('btnDecrypt').disabled = true;
+      }
+
+      if (!result.success) {
+        output += `\n<span class="error">File rejected - invalid type</span>`;
+      }
+
+      resultEl.innerHTML = output;
+    });
+
+    // Decrypt file (download/preview path)
+    document.getElementById('btnDecrypt').addEventListener('click', () => {
+      if (!lastProcessedBytes || !wasmInstance) return;
+
+      const resultEl = document.getElementById('decryptResult');
+      resultEl.textContent = 'Decrypting...';
+
+      const keyStr = document.getElementById('decryptKey').value;
+      if (!keyStr) {
+        resultEl.innerHTML = '<span class="error">Enter a decryption key</span>';
+        return;
+      }
+
+      const keyBytes = new TextEncoder().encode(keyStr);
+      const mem = new Uint8Array(wasmInstance.exports.memory.buffer);
+
+      // Write encrypted bytes into WASM memory
+      mem.set(lastProcessedBytes, FILE_OFFSET);
+      mem.set(keyBytes, KEY_OFFSET);
+
+      const totalLen = wasmInstance.exports.decryptFile(
+        FILE_OFFSET, lastProcessedBytes.length,
+        KEY_OFFSET, keyBytes.length,
+        OUT_OFFSET, MAX_OUT
+      );
+
+      const result = parseHeader(wasmInstance, OUT_OFFSET, totalLen);
+
+      let output = `Encrypted input: ${lastProcessedBytes.length} bytes\n`;
+      output += `Total output: ${totalLen} bytes\n`;
+      output += `---\n`;
+      output += `Success:   ${result.success}\n`;
+      output += `File type: ${result.fileType}\n`;
+      output += `Payload:   ${result.payloadLen} bytes\n`;
+
+      if (!result.success) {
+        output += `\n<span class="error">Decryption failed (wrong key?)</span>`;
+        resultEl.innerHTML = output;
+        return;
+      }
+
+      resultEl.innerHTML = output;
+
+      // Show preview
+      const container = document.getElementById('previewContainer');
+      const imgEl = document.getElementById('previewImg');
+      const pdfEl = document.getElementById('previewPdf');
+      const csvEl = document.getElementById('previewCsv');
+
+      // Hide all previews first
+      container.style.display = 'none';
+      imgEl.style.display = 'none';
+      pdfEl.style.display = 'none';
+      csvEl.style.display = 'none';
+
+      // Copy decrypted bytes out before creating blob
+      const decryptedBytes = new Uint8Array(result.payload).slice();
+
+      if (result.fileType === 'image') {
+        const blob = new Blob([decryptedBytes]);
+        imgEl.src = URL.createObjectURL(blob);
+        imgEl.style.display = 'block';
+        container.style.display = 'block';
+      } else if (result.fileType === 'pdf') {
+        const blob = new Blob([decryptedBytes], { type: 'application/pdf' });
+        pdfEl.src = URL.createObjectURL(blob);
+        pdfEl.style.display = 'block';
+        container.style.display = 'block';
+      } else if (result.fileType === 'csv') {
+        const text = new TextDecoder().decode(decryptedBytes);
+        csvEl.textContent = text;
+        csvEl.style.display = 'block';
+        container.style.display = 'block';
+      }
+    });
+  </script>
+</body>
+</html>
